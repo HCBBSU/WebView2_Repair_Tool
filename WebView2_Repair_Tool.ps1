@@ -21,9 +21,60 @@
 #   
 ###########################################################################################################################################################
 
-# Step 1: Uninstall WebView2 by removing its registry keys
-Get-ItemProperty -Path hklm:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\* | 
-    Where-Object { $_.name -like "*WebView2*" } | Remove-Item -ErrorAction SilentlyContinue
+# Step 0: Remove IFEO "Debugger" stubs that can silently block Edge/WebView2 installers
+function Repair-WebView2IFEO {
+    <#
+    .SYNOPSIS
+      Removes IFEO "Debugger" hooks that silently hijack Edge/WebView2 executables.
+
+    .DESCRIPTION
+      Deletes the 'Debugger' value under HKLM\...\Image File Execution Options for:
+        - msedge.exe
+        - msedgewebview2.exe
+        - MicrosoftEdgeUpdate.exe
+      If the key or value is absent, it does nothing. Runs silently.
+    #>
+    $ifeoBase = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+    $targets  = @('msedge.exe','msedgewebview2.exe','MicrosoftEdgeUpdate.exe')
+
+    foreach ($name in $targets) {
+        $key = Join-Path -Path $ifeoBase -ChildPath $name
+        if (Test-Path -LiteralPath $key) {
+            try {
+                $hasDebugger = Get-ItemProperty -LiteralPath $key -Name 'Debugger' -ErrorAction SilentlyContinue
+                if ($null -ne $hasDebugger) {
+                    Remove-ItemProperty -LiteralPath $key -Name 'Debugger' -ErrorAction SilentlyContinue
+                }
+            } catch {
+                # Intentionally silent; no prompts or errors by design.
+            }
+        }
+    }
+}
+Repair-WebView2IFEO
+
+# Step 1: Uninstall WebView2 by removing its registry "Clients" key(s)
+# Target: HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}
+# Fallback: any Clients subkey whose 'name' value contains "WebView2"
+try {
+    $clientsKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients'
+    if (Test-Path -LiteralPath $clientsKey) {
+        $webviewGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+        Get-ChildItem -LiteralPath $clientsKey -ErrorAction SilentlyContinue | ForEach-Object {
+            $remove = $false
+            if ($_.PSChildName -eq $webviewGuid) { $remove = $true }
+            else {
+                $displayName = (Get-ItemProperty -LiteralPath $_.PsPath -Name 'name' -ErrorAction SilentlyContinue).name
+                if ($displayName -like '*WebView2*') { $remove = $true }
+            }
+            if ($remove) {
+                Remove-Item -LiteralPath $_.PsPath -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+} catch {
+    # Silent by design
+}
 
 # Step 2: Determine the script's directory (compatible with all PowerShell versions)
 $scriptPath = $PSScriptRoot
@@ -35,12 +86,13 @@ if (-not $scriptPath) {
 $installerPath = Join-Path -Path $scriptPath -ChildPath "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 
 # Step 4: Reinstall WebView2 using the installer if it exists
-if (Test-Path $installerPath) {
+if (Test-Path -LiteralPath $installerPath) {
     Start-Process -FilePath $installerPath -ArgumentList "/silent /install" -NoNewWindow -Wait
 }
 
 # Step 5: Find all running WebView2 processes
-$webviewProcesses = Get-CimInstance Win32_Process | Where-Object { $_.Name -match "msedgewebview2" } -ErrorAction SilentlyContinue
+$webviewProcesses = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match "msedgewebview2" }
 
 # Initialize an array to store parent processes before killing WebView2
 $parentProcesses = @()
@@ -50,7 +102,8 @@ $excludedParents = @("explorer.exe", "svchost.exe", "services.exe", "wininit.exe
 
 foreach ($process in $webviewProcesses) {
     # Get the parent process of each WebView2 instance
-    $parentProcess = Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -eq $process.ParentProcessId } -ErrorAction SilentlyContinue
+    $parentProcess = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -eq $process.ParentProcessId }
 
     # Store parent process details if it's not in the exclusion list
     if ($parentProcess -and ($parentProcess.Name -notin $excludedParents)) {
@@ -72,14 +125,14 @@ foreach ($parent in $parentProcesses) {
 
 # Step 7: Cleanup older versions of WebView2
 # Get all folders in the WebView2 installation directory that follow a version number pattern
-$items = Get-Item -Path "${$env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*" -ErrorAction SilentlyContinue | 
+$items = Get-Item -Path "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*" -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match '^\d+(\.\d+)+$' }  # Match version number folders
 
 # Find the highest version number (latest version)
 $latestVersion = ($items | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1)
 
 # Remove all WebView2 versions except the latest
-$items | Where-Object { $_.FullName -ne $latestVersion.FullName } | ForEach-Object {
+$items | Where-Object { $latestVersion -and ($_.FullName -ne $latestVersion.FullName) } | ForEach-Object {
     Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
 }
 
@@ -87,6 +140,6 @@ $items | Where-Object { $_.FullName -ne $latestVersion.FullName } | ForEach-Obje
 foreach ($parent in $parentProcesses) {
     if ($parent.CommandLine) {
         # Restart the parent process using its original command line, hidden from the user
-        Start-Process -FilePath "powershell.exe" -ArgumentList "-Command Start-Process -FilePath 'cmd.exe' -ArgumentList '/c $($parent.CommandLine)' -WindowStyle Hidden" -WindowStyle Hidden -ErrorAction SilentlyContinue
+        Start-Process -FilePath "cmd.exe" -ArgumentList @('/c', $parent.CommandLine) -WindowStyle Hidden -ErrorAction SilentlyContinue
     }
 }
